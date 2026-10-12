@@ -1,0 +1,35 @@
+{
+    "task": "A_vs_E",
+    "best_model": "RandomForest",
+    "best_cv_f1": 1.0,
+    "test_accuracy": 1.0,
+    "test_precision": 1.0,
+    "test_recall": 1.0,
+    "test_f1": 1.0,
+    "best_params": {
+        "model__max_depth": null,
+        "model__min_samples_split": 2,
+        "model__n_estimators": 100
+    },
+    "features": [
+        "mean",
+        "std",
+        "variance",
+        "rms",
+        "peak_to_peak",
+        "skewness",
+        "kurtosis",
+        "hjorth_activity",
+        "hjorth_mobility",
+        "hjorth_complexity",
+        "total_power",
+        "dominant_frequency",
+        "delta_power",
+        "theta_power",
+        "alpha_power",
+        "beta_power",
+        "gamma_power"
+    ],
+    "random_state": 42,
+    "test_size": 0.2
+}

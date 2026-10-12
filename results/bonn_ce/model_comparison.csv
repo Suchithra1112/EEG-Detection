@@ -1,0 +1,4 @@
+model,best_cv_f1,best_parameters
+RandomForest,0.9878787878787879,"{'model__max_depth': None, 'model__min_samples_split': 2, 'model__n_estimators': 100}"
+SVM,0.9939393939393939,"{'model__C': 10, 'model__class_weight': None, 'model__kernel': 'rbf'}"
+ExtraTrees,0.9814271749755621,"{'model__max_depth': None, 'model__min_samples_split': 2, 'model__n_estimators': 100}"

@@ -1,0 +1,27 @@
+{
+    "task": "Bonn Set C vs Set E",
+    "evaluation": "5-fold nested stratified cross-validation",
+    "recordings": 200,
+    "features": 17,
+    "oof_accuracy": 0.985,
+    "oof_precision": 0.98989898989899,
+    "oof_recall": 0.98,
+    "oof_f1": 0.9849246231155779,
+    "confusion_matrix": [
+        [
+            99,
+            1
+        ],
+        [
+            2,
+            98
+        ]
+    ],
+    "selected_model_per_fold": [
+        "RandomForest",
+        "RandomForest",
+        "SVM",
+        "RandomForest",
+        "RandomForest"
+    ]
+}

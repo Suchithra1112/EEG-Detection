@@ -1,0 +1,76 @@
+{
+  "evaluation": "Nested stratified participant-grouped cross-validation",
+  "positive_class": "MDD",
+  "negative_class": "HC",
+  "outer_folds": 5,
+  "inner_folds": 3,
+  "participants": 53,
+  "windows": 15918,
+  "feature_count": 30,
+  "features": [
+    "mean_mean",
+    "mean_std",
+    "std_mean",
+    "std_std",
+    "variance_mean",
+    "variance_std",
+    "rms_mean",
+    "rms_std",
+    "peak_to_peak_mean",
+    "peak_to_peak_std",
+    "skewness_mean",
+    "skewness_std",
+    "kurtosis_mean",
+    "kurtosis_std",
+    "hjorth_activity_mean",
+    "hjorth_activity_std",
+    "hjorth_mobility_mean",
+    "hjorth_mobility_std",
+    "hjorth_complexity_mean",
+    "hjorth_complexity_std",
+    "delta_power_mean",
+    "delta_power_std",
+    "theta_power_mean",
+    "theta_power_std",
+    "alpha_power_mean",
+    "alpha_power_std",
+    "beta_power_mean",
+    "beta_power_std",
+    "gamma_power_mean",
+    "gamma_power_std"
+  ],
+  "participant_level_metrics": {
+    "accuracy": 0.5471698113207547,
+    "precision": 0.5,
+    "recall": 0.4583333333333333,
+    "f1": 0.4782608695652174,
+    "confusion_matrix": [
+      [
+        18,
+        11
+      ],
+      [
+        13,
+        11
+      ]
+    ]
+  },
+  "window_level_metrics": {
+    "accuracy": 0.5391380826737028,
+    "precision": 0.4902183158491636,
+    "recall": 0.48041122534037234,
+    "f1": 0.48526522593320237,
+    "confusion_matrix": [
+      [
+        5124,
+        3596
+      ],
+      [
+        3740,
+        3458
+      ]
+    ]
+  },
+  "participant_decision_rule": "MDD if at least 50% of participant windows predict MDD",
+  "limitation": "Participant-grouped internal evaluation only. Results do not constitute independent external or clinical validation."
+}

@@ -1,0 +1,23 @@
+# Python environment and cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Secrets and local configuration
+.env
+.env.*
+
+# Raw EEG datasets
+data/raw/
+
+# Generated processed data and feature tables
+data/processed/
+
+# Generated model files
+models/
+
+# Temporary files
+*.tmp
+.DS_Store
+Thumbs.db
