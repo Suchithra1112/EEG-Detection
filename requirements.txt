@@ -1,7 +1,8 @@
+streamlit
 numpy
 pandas
 scipy
 matplotlib
 scikit-learn
 joblib
-pytest
+openpyxl
