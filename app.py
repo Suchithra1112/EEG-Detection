@@ -1,10 +1,14 @@
 
 from pathlib import Path
+from io import BytesIO
 
 import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
+
+from scipy.io import loadmat
+from scipy.signal import butter, sosfiltfilt
 
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
@@ -54,6 +58,17 @@ MODMA_FEATURE_FILE = (
     ROOT / "models" / "modma_depression"
     / "optimized_8feature_list.joblib"
 )
+
+
+# =====================================================
+# PREPROCESSING SETTINGS
+# Must match preprocess_modma.py
+# =====================================================
+
+MODMA_LOW_CUT_HZ = 0.5
+MODMA_HIGH_CUT_HZ = 40.0
+MODMA_FILTER_ORDER = 4
+MODMA_MIN_CHANNELS = 100
 
 
 # =====================================================
@@ -116,6 +131,241 @@ st.set_page_config(
 
 
 # =====================================================
+# BONN TXT FILE LOADER
+# =====================================================
+
+def load_bonn_txt(uploaded_file):
+
+    try:
+        signal = np.loadtxt(
+            BytesIO(uploaded_file.getvalue()),
+            dtype=np.float64
+        )
+
+    except Exception as error:
+        raise ValueError(
+            f"Could not read Bonn TXT file: {error}"
+        )
+
+    signal = np.asarray(signal, dtype=np.float64).reshape(-1)
+
+    if signal.size != 4097:
+        raise ValueError(
+            f"Invalid Bonn recording. Expected 4097 samples, "
+            f"but received {signal.size}."
+        )
+
+    if not np.isfinite(signal).all():
+        raise ValueError(
+            "Bonn EEG contains NaN or infinite values."
+        )
+
+    return signal
+
+
+# =====================================================
+# MODMA MAT FILE LOADER AND PREPROCESSING
+# =====================================================
+
+def load_modma_mat(uploaded_file):
+
+    try:
+        mat_data = loadmat(
+            BytesIO(uploaded_file.getvalue())
+        )
+
+    except Exception as error:
+        raise ValueError(
+            f"Could not read MODMA MAT file: {error}"
+        )
+
+    # -----------------------------------------------
+    # Read sampling rate
+    # -----------------------------------------------
+
+    if "samplingRate" not in mat_data:
+        raise ValueError(
+            "MODMA MAT file does not contain samplingRate."
+        )
+
+    fs_values = np.asarray(
+        mat_data["samplingRate"],
+        dtype=np.float64
+    ).ravel()
+
+    if fs_values.size != 1:
+        raise ValueError(
+            "Invalid samplingRate value in MAT file."
+        )
+
+    fs = float(fs_values[0])
+
+    if not np.isfinite(fs) or fs <= 2 * MODMA_HIGH_CUT_HZ:
+        raise ValueError(
+            f"Invalid sampling rate: {fs} Hz."
+        )
+
+    # -----------------------------------------------
+    # Find EEG signal variable
+    # Same identification logic as preprocess_modma.py
+    # -----------------------------------------------
+
+    candidates = []
+
+    for name, value in mat_data.items():
+
+        if name.startswith("__"):
+            continue
+
+        if name.lower().startswith("impedances"):
+            continue
+
+        array = np.asarray(value)
+
+        if (
+            array.ndim == 2
+            and array.shape[0] >= MODMA_MIN_CHANNELS
+            and np.issubdtype(array.dtype, np.number)
+        ):
+            candidates.append((name, array))
+
+    if len(candidates) != 1:
+        candidate_names = [
+            name for name, _ in candidates
+        ]
+
+        raise ValueError(
+            "Could not uniquely identify the EEG signal. "
+            f"Found candidates: {candidate_names}"
+        )
+
+    variable_name, signal = candidates[0]
+
+    signal = np.asarray(
+        signal,
+        dtype=np.float64
+    )
+
+    # -----------------------------------------------
+    # Validate signal
+    # -----------------------------------------------
+
+    if signal.ndim != 2:
+        raise ValueError(
+            "MODMA EEG must be a 2D channels-by-samples array."
+        )
+
+    if signal.shape[0] < MODMA_MIN_CHANNELS:
+        raise ValueError(
+            f"Expected at least {MODMA_MIN_CHANNELS} channels. "
+            f"Found {signal.shape[0]}."
+        )
+
+    if signal.shape[1] < WINDOW_SAMPLES:
+        raise ValueError(
+            "MODMA recording is shorter than four seconds."
+        )
+
+    if not np.isfinite(signal).all():
+        raise ValueError(
+            "MODMA EEG contains NaN or infinite values."
+        )
+
+    # -----------------------------------------------
+    # Apply the exact training preprocessing
+    # Fourth-order Butterworth bandpass: 0.5-40 Hz
+    # -----------------------------------------------
+
+    sos = butter(
+        MODMA_FILTER_ORDER,
+        [MODMA_LOW_CUT_HZ, MODMA_HIGH_CUT_HZ],
+        btype="bandpass",
+        fs=fs,
+        output="sos"
+    )
+
+    filtered_signal = sosfiltfilt(
+        sos,
+        signal,
+        axis=1
+    )
+
+    return filtered_signal, fs, variable_name
+
+
+# =====================================================
+# EXTRACT MODMA WINDOW FEATURES
+# =====================================================
+
+def extract_modma_feature_rows(signal, feature_columns):
+
+    if signal.ndim != 2:
+        raise ValueError(
+            "MODMA EEG must have channels-by-samples shape."
+        )
+
+    if signal.shape[0] < MODMA_MIN_CHANNELS:
+        raise ValueError(
+            f"Expected at least {MODMA_MIN_CHANNELS} channels."
+        )
+
+    if signal.shape[1] < WINDOW_SAMPLES:
+        raise ValueError(
+            "MODMA EEG recording is too short."
+        )
+
+    rows = []
+
+    for start in range(
+        0,
+        signal.shape[1] - WINDOW_SAMPLES + 1,
+        STEP_SAMPLES
+    ):
+
+        window = signal[
+            :,
+            start:start + WINDOW_SAMPLES
+        ]
+
+        extracted = get_features(window)
+
+        row = {}
+
+        for feature in feature_columns:
+
+            if feature not in extracted:
+                raise ValueError(
+                    f"Required MODMA feature missing: {feature}"
+                )
+
+            row[feature] = extracted[feature]
+
+        rows.append(row)
+
+    if not rows:
+        raise ValueError(
+            "No valid MODMA windows were extracted."
+        )
+
+    feature_df = pd.DataFrame(
+        rows,
+        columns=feature_columns
+    )
+
+    feature_df = feature_df.replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+    if feature_df.isna().any().any():
+        raise ValueError(
+            "Extracted MODMA features contain invalid values."
+        )
+
+    return feature_df
+
+
+# =====================================================
 # LOAD FOUR-CLASS MODEL
 # =====================================================
 
@@ -136,10 +386,14 @@ def load_four_class_model():
     scaler = joblib.load(FOUR_CLASS_SCALER_FILE)
 
     if len(FOUR_CLASS_FEATURES) != 15:
-        raise ValueError("Expected 15 features.")
+        raise ValueError(
+            "Expected 15 four-class features."
+        )
 
     if getattr(scaler, "n_features_in_", 15) != 15:
-        raise ValueError("Four-class scaler does not match 15 features.")
+        raise ValueError(
+            "Four-class scaler does not match 15 features."
+        )
 
     return model, scaler
 
@@ -162,10 +416,15 @@ def load_modma_model():
         )
 
     model = joblib.load(MODMA_MODEL_FILE)
-    feature_columns = joblib.load(MODMA_FEATURE_FILE)
+
+    feature_columns = joblib.load(
+        MODMA_FEATURE_FILE
+    )
 
     if len(feature_columns) != 8:
-        raise ValueError("Expected 8 MODMA features.")
+        raise ValueError(
+            "Expected 8 MODMA features."
+        )
 
     return model, feature_columns
 
@@ -192,11 +451,22 @@ def train_bonn_model():
     ]
 
     if missing:
-        raise ValueError(f"Missing Bonn columns: {missing}")
+        raise ValueError(
+            f"Missing Bonn columns: {missing}"
+        )
 
-    df = df[df["group"].isin(["C", "E"])].copy()
-    df = df.replace([np.inf, -np.inf], np.nan)
-    df = df.dropna(subset=FEATURE_NAMES)
+    df = df[
+        df["group"].isin(["C", "E"])
+    ].copy()
+
+    df = df.replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+    df = df.dropna(
+        subset=FEATURE_NAMES
+    )
 
     X = df[FEATURE_NAMES]
 
@@ -219,11 +489,17 @@ def train_bonn_model():
         random_state=42
     )
 
-    model.fit(X_train, y_train)
+    model.fit(
+        X_train,
+        y_train
+    )
 
     predictions = model.predict(X_test)
 
-    accuracy = accuracy_score(y_test, predictions)
+    accuracy = accuracy_score(
+        y_test,
+        predictions
+    )
 
     matrix = confusion_matrix(
         y_test,
@@ -245,9 +521,18 @@ def train_bonn_model():
         random_state=42
     )
 
-    final_model.fit(X, y)
+    final_model.fit(
+        X,
+        y
+    )
 
-    return final_model, accuracy, matrix, report, len(df)
+    return (
+        final_model,
+        accuracy,
+        matrix,
+        report,
+        len(df)
+    )
 
 
 # =====================================================
@@ -263,20 +548,26 @@ def extract_four_class_features(signal, source):
                 "Bonn EEG must be a one-dimensional signal."
             )
 
-        features = extract_features(signal, FS)
+        features = extract_features(
+            signal,
+            FS
+        )
 
         row = {
             name: features[name]
             for name in FOUR_CLASS_FEATURES
         }
 
-        return pd.DataFrame([row], columns=FOUR_CLASS_FEATURES)
+        return pd.DataFrame(
+            [row],
+            columns=FOUR_CLASS_FEATURES
+        )
 
     elif source == "MODMA":
 
         if signal.ndim != 2:
             raise ValueError(
-                "MODMA EEG must have shape (channels, samples)."
+                "MODMA EEG must have channels-by-samples shape."
             )
 
         if signal.shape[1] < WINDOW_SAMPLES:
@@ -310,21 +601,27 @@ def extract_four_class_features(signal, source):
             rows.append(row)
 
         if not rows:
-            raise ValueError("No valid MODMA windows extracted.")
+            raise ValueError(
+                "No valid MODMA windows extracted."
+            )
 
         return pd.DataFrame(
             rows,
             columns=FOUR_CLASS_FEATURES
         )
 
-    raise ValueError("Unknown EEG dataset source.")
+    raise ValueError(
+        "Unknown EEG dataset source."
+    )
 
 
 # =====================================================
 # APPLICATION HEADER
 # =====================================================
 
-st.title("🧠 EEG-Based Detection System")
+st.title(
+    "🧠 EEG-Based Detection System"
+)
 
 st.write(
     "EEG research application for epilepsy and depression "
@@ -356,14 +653,12 @@ choice = st.sidebar.radio(
 
 if choice == "Four-Class EEG Classification":
 
-    st.header("Four-Class EEG Classification")
+    st.header(
+        "Four-Class EEG Classification"
+    )
 
     st.write(
         "Classifies EEG features into four experimental categories."
-    )
-
-    st.info(
-        "Select the dataset format corresponding to your uploaded EEG file."
     )
 
     source = st.selectbox(
@@ -371,33 +666,76 @@ if choice == "Four-Class EEG Classification":
         ["Bonn", "MODMA"]
     )
 
+    if source == "Bonn":
+
+        accepted_type = ["txt"]
+        upload_label = "Upload Bonn EEG recording (.txt)"
+
+    else:
+
+        accepted_type = ["mat"]
+        upload_label = "Upload MODMA EEG recording (.mat)"
+
+    st.info(
+        f"Selected dataset: {source}. "
+        f"Accepted file format: .{accepted_type[0]}"
+    )
+
     try:
 
         model, scaler = load_four_class_model()
 
-        st.success("Four-class model and scaler loaded successfully.")
+        st.success(
+            "Four-class model and scaler loaded successfully."
+        )
 
         col1, col2 = st.columns(2)
 
-        col1.metric("Model", "Extra Trees")
-        col2.metric("Features", "15")
+        col1.metric(
+            "Model",
+            "Extra Trees"
+        )
+
+        col2.metric(
+            "Features",
+            "15"
+        )
 
         uploaded_file = st.file_uploader(
-            "Upload EEG recording (.npy)",
-            type=["npy"],
+            upload_label,
+            type=accepted_type,
             key="four_class_upload"
         )
 
         if uploaded_file is not None:
 
-            signal = np.load(
-                uploaded_file,
-                allow_pickle=False
-            )
+            if source == "Bonn":
+
+                signal = load_bonn_txt(
+                    uploaded_file
+                )
+
+            else:
+
+                signal, fs, variable_name = load_modma_mat(
+                    uploaded_file
+                )
+
+                st.success(
+                    f"MODMA signal loaded: {variable_name}"
+                )
+
+                st.caption(
+                    f"Sampling rate: {fs} Hz | "
+                    f"Channels: {signal.shape[0]} | "
+                    f"Samples: {signal.shape[1]}"
+                )
 
             if not np.isfinite(signal).all():
 
-                st.error("EEG file contains invalid values.")
+                st.error(
+                    "EEG file contains invalid values."
+                )
 
             else:
 
@@ -413,39 +751,52 @@ if choice == "Four-Class EEG Classification":
 
                 if feature_df.empty:
 
-                    st.error("No valid EEG features extracted.")
+                    st.error(
+                        "No valid EEG features extracted."
+                    )
 
                 else:
 
-                    # Apply the scaler used during model training
-                    scaled_features = scaler.transform(feature_df)
+                    scaled_features = scaler.transform(
+                        feature_df[FOUR_CLASS_FEATURES]
+                    )
 
-                    # Predict each window
-                    predictions = model.predict(scaled_features)
+                    predictions = model.predict(
+                        scaled_features
+                    )
 
                     probabilities = model.predict_proba(
                         scaled_features
                     )
 
-                    # Average probabilities for recording-level result
                     average_probabilities = np.mean(
                         probabilities,
                         axis=0
                     )
 
-                    model_classes = list(model.classes_)
+                    model_classes = list(
+                        model.classes_
+                    )
 
                     predicted_class = model_classes[
                         int(np.argmax(average_probabilities))
                     ]
 
-                    if isinstance(predicted_class, (int, np.integer)):
+                    if isinstance(
+                        predicted_class,
+                        (int, np.integer)
+                    ):
+
                         predicted_label = CLASS_LABELS.get(
                             int(predicted_class),
                             str(predicted_class)
                         )
+
                     else:
-                        predicted_label = str(predicted_class)
+
+                        predicted_label = str(
+                            predicted_class
+                        )
 
                     confidence = float(
                         np.max(average_probabilities)
@@ -453,19 +804,24 @@ if choice == "Four-Class EEG Classification":
 
                     st.divider()
 
-                    st.subheader("Four-Class Prediction Result")
+                    st.subheader(
+                        "Four-Class Prediction Result"
+                    )
 
                     if predicted_label == "Healthy":
+
                         st.success(
                             f"Predicted Class: {predicted_label}"
                         )
 
                     elif predicted_label == "Experimental Comorbidity":
+
                         st.warning(
                             f"Predicted Class: {predicted_label}"
                         )
 
                     else:
+
                         st.error(
                             f"Predicted Class: {predicted_label}"
                         )
@@ -482,18 +838,26 @@ if choice == "Four-Class EEG Classification":
                         len(feature_df)
                     )
 
-                    st.subheader("Class Scores")
+                    st.subheader(
+                        "Class Scores"
+                    )
 
                     score_rows = []
 
                     for index, class_id in enumerate(model_classes):
 
-                        if isinstance(class_id, (int, np.integer)):
+                        if isinstance(
+                            class_id,
+                            (int, np.integer)
+                        ):
+
                             label = CLASS_LABELS.get(
                                 int(class_id),
                                 str(class_id)
                             )
+
                         else:
+
                             label = str(class_id)
 
                         score_rows.append({
@@ -503,7 +867,9 @@ if choice == "Four-Class EEG Classification":
                             )
                         })
 
-                    score_df = pd.DataFrame(score_rows)
+                    score_df = pd.DataFrame(
+                        score_rows
+                    )
 
                     st.bar_chart(
                         score_df.set_index("Class")
@@ -514,28 +880,40 @@ if choice == "Four-Class EEG Classification":
                         use_container_width=True
                     )
 
-                    st.subheader("Extracted EEG Features")
+                    st.subheader(
+                        "Extracted EEG Features"
+                    )
 
                     st.dataframe(
                         feature_df,
                         use_container_width=True
                     )
 
-                    with st.expander("Individual window predictions"):
+                    with st.expander(
+                        "Individual window predictions"
+                    ):
 
                         window_labels = []
 
                         for prediction in predictions:
 
-                            if isinstance(prediction, (int, np.integer)):
+                            if isinstance(
+                                prediction,
+                                (int, np.integer)
+                            ):
+
                                 window_labels.append(
                                     CLASS_LABELS.get(
                                         int(prediction),
                                         str(prediction)
                                     )
                                 )
+
                             else:
-                                window_labels.append(str(prediction))
+
+                                window_labels.append(
+                                    str(prediction)
+                                )
 
                         window_df = pd.DataFrame({
                             "Window": np.arange(
@@ -558,7 +936,9 @@ if choice == "Four-Class EEG Classification":
 
     except Exception as e:
 
-        st.error(f"Four-class detection error: {str(e)}")
+        st.error(
+            f"Four-class detection error: {str(e)}"
+        )
 
 
 # =====================================================
@@ -567,67 +947,101 @@ if choice == "Four-Class EEG Classification":
 
 elif choice == "Bonn - Epilepsy Detection":
 
-    st.header("Bonn EEG - Epilepsy Detection")
+    st.header(
+        "Bonn EEG - Epilepsy Detection"
+    )
 
     try:
 
         model, accuracy, matrix, report, total = train_bonn_model()
 
-        st.success("Bonn model loaded successfully.")
+        st.success(
+            "Bonn model loaded successfully."
+        )
 
-        st.metric("Holdout Accuracy", f"{accuracy * 100:.2f}%")
+        st.metric(
+            "Holdout Accuracy",
+            f"{accuracy * 100:.2f}%"
+        )
 
         uploaded_file = st.file_uploader(
-            "Upload Bonn EEG (.npy)",
-            type=["npy"],
+            "Upload Bonn EEG recording (.txt)",
+            type=["txt"],
             key="bonn_upload"
         )
 
         if uploaded_file is not None:
 
-            signal = np.load(uploaded_file, allow_pickle=False)
+            signal = load_bonn_txt(
+                uploaded_file
+            )
 
-            if signal.ndim != 1 or not np.isfinite(signal).all():
+            features = extract_features(
+                signal,
+                FS
+            )
 
-                st.error("Invalid Bonn EEG signal.")
+            input_df = pd.DataFrame(
+                [features],
+                columns=FEATURE_NAMES
+            )
+
+            prediction = int(
+                model.predict(input_df)[0]
+            )
+
+            probabilities = model.predict_proba(
+                input_df
+            )[0]
+
+            classes = list(
+                model.classes_
+            )
+
+            if prediction == 1:
+
+                st.error(
+                    "Predicted Class: Ictal (Seizure)"
+                )
 
             else:
 
-                features = extract_features(signal, FS)
-
-                input_df = pd.DataFrame(
-                    [features],
-                    columns=FEATURE_NAMES
+                st.success(
+                    "Predicted Class: Interictal"
                 )
 
-                prediction = int(model.predict(input_df)[0])
+            st.metric(
+                "Model Confidence",
+                f"{probabilities[classes.index(prediction)] * 100:.2f}%"
+            )
 
-                probabilities = model.predict_proba(input_df)[0]
+            with st.expander(
+                "Extracted Features"
+            ):
 
-                classes = list(model.classes_)
-
-                if prediction == 1:
-                    st.error("Predicted Class: Ictal (Seizure)")
-                else:
-                    st.success("Predicted Class: Interictal")
-
-                st.metric(
-                    "Model Confidence",
-                    f"{probabilities[classes.index(prediction)] * 100:.2f}%"
+                st.dataframe(
+                    input_df
                 )
 
-                with st.expander("Extracted Features"):
-                    st.dataframe(input_df)
+        with st.expander(
+            "Model Evaluation"
+        ):
 
-        with st.expander("Model Evaluation"):
-
-            st.write("Confusion Matrix")
+            st.write(
+                "Confusion Matrix"
+            )
 
             st.dataframe(
                 pd.DataFrame(
                     matrix,
-                    index=["Actual Interictal", "Actual Ictal"],
-                    columns=["Predicted Interictal", "Predicted Ictal"]
+                    index=[
+                        "Actual Interictal",
+                        "Actual Ictal"
+                    ],
+                    columns=[
+                        "Predicted Interictal",
+                        "Predicted Ictal"
+                    ]
                 )
             )
 
@@ -637,7 +1051,9 @@ elif choice == "Bonn - Epilepsy Detection":
 
     except Exception as e:
 
-        st.error(f"Bonn detection error: {str(e)}")
+        st.error(
+            f"Bonn detection error: {str(e)}"
+        )
 
 
 # =====================================================
@@ -646,105 +1062,111 @@ elif choice == "Bonn - Epilepsy Detection":
 
 elif choice == "MODMA - Depression Detection":
 
-    st.header("MODMA EEG - Depression Detection")
+    st.header(
+        "MODMA EEG - Depression Detection"
+    )
 
     try:
 
         model, feature_columns = load_modma_model()
 
-        st.success("Optimized MODMA model loaded successfully.")
+        st.success(
+            "Optimized MODMA model loaded successfully."
+        )
 
-        st.metric("Selected Features", len(feature_columns))
+        st.metric(
+            "Selected Features",
+            len(feature_columns)
+        )
 
         uploaded_file = st.file_uploader(
-            "Upload MODMA EEG (.npy)",
-            type=["npy"],
+            "Upload MODMA EEG recording (.mat)",
+            type=["mat"],
             key="modma_upload"
         )
 
         if uploaded_file is not None:
 
-            signal = np.load(uploaded_file, allow_pickle=False)
+            signal, fs, variable_name = load_modma_mat(
+                uploaded_file
+            )
 
-            if signal.ndim != 2 or not np.isfinite(signal).all():
+            st.success(
+                f"MODMA signal loaded: {variable_name}"
+            )
+
+            st.caption(
+                f"Sampling rate: {fs} Hz | "
+                f"Channels: {signal.shape[0]} | "
+                f"Samples: {signal.shape[1]}"
+            )
+
+            input_df = extract_modma_feature_rows(
+                signal,
+                feature_columns
+            )
+
+            predictions = model.predict(
+                input_df
+            )
+
+            probabilities = model.predict_proba(
+                input_df
+            )
+
+            classes = list(
+                model.classes_
+            )
+
+            average_probabilities = np.mean(
+                probabilities,
+                axis=0
+            )
+
+            final_index = int(
+                np.argmax(average_probabilities)
+            )
+
+            final_prediction = classes[
+                final_index
+            ]
+
+            if final_prediction == "Depressed":
 
                 st.error(
-                    "MODMA EEG must be a valid 2D channels-by-samples array."
+                    "Predicted Class: Depressed"
                 )
-
-            elif signal.shape[1] < WINDOW_SAMPLES:
-
-                st.error("Recording is too short.")
 
             else:
 
-                rows = []
-
-                for start in range(
-                    0,
-                    signal.shape[1] - WINDOW_SAMPLES + 1,
-                    STEP_SAMPLES
-                ):
-
-                    window = signal[
-                        :,
-                        start:start + WINDOW_SAMPLES
-                    ]
-
-                    extracted = get_features(window)
-
-                    row = {
-                        feature: extracted[
-                            MODMA_FEATURE_MAPPING[feature]
-                        ]
-                        for feature in feature_columns
-                    }
-
-                    rows.append(row)
-
-                input_df = pd.DataFrame(
-                    rows,
-                    columns=feature_columns
+                st.success(
+                    "Predicted Class: Healthy"
                 )
 
-                predictions = model.predict(input_df)
+            st.metric(
+                "Model Score",
+                f"{average_probabilities[final_index] * 100:.2f}%"
+            )
 
-                probabilities = model.predict_proba(input_df)
+            st.metric(
+                "EEG Windows",
+                len(input_df)
+            )
 
-                classes = list(model.classes_)
+            with st.expander(
+                "Extracted Features"
+            ):
 
-                average_probabilities = np.mean(
-                    probabilities,
-                    axis=0
+                st.dataframe(
+                    input_df,
+                    use_container_width=True
                 )
-
-                final_index = int(
-                    np.argmax(average_probabilities)
-                )
-
-                final_prediction = classes[final_index]
-
-                if final_prediction == "Depressed":
-                    st.error("Predicted Class: Depressed")
-                else:
-                    st.success("Predicted Class: Healthy")
-
-                st.metric(
-                    "Model Score",
-                    f"{average_probabilities[final_index] * 100:.2f}%"
-                )
-
-                st.metric(
-                    "EEG Windows",
-                    len(input_df)
-                )
-
-                with st.expander("Extracted Features"):
-                    st.dataframe(input_df)
 
     except Exception as e:
 
-        st.error(f"MODMA detection error: {str(e)}")
+        st.error(
+            f"MODMA detection error: {str(e)}"
+        )
 
 
 # =====================================================
